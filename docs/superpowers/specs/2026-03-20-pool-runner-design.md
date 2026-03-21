@@ -71,9 +71,11 @@ racecar --pool user-events
 
 ### Liveness Probe
 
-- Single `LivenessProbe` installed by `PoolRunner`.
-- `PoolRunner`'s monitor loop touches the liveness file each iteration (confirming all threads are alive).
-- If a thread dies, the file stops being touched, probe fails, K8s restarts the pod.
+- `PoolRunner` does NOT use the existing `LivenessProbe` class (which subscribes to `start_main_loop.racecar` notifications). That mechanism would be triggered by any single consumer polling, masking the death of other consumers.
+- Instead, `PoolRunner` touches the liveness file directly from its monitor loop, only after confirming all worker threads are alive.
+- The liveness file path and max interval settings are read from `Racecar.config` as usual.
+- `racecarctl liveness_probe` works unchanged — it just checks the file's mtime.
+- In single-consumer mode, the existing `LivenessProbe` class continues to work as today.
 
 ### Error Handling
 
@@ -87,36 +89,78 @@ racecar --pool user-events
 - Ruby's `Logger` is already thread-safe.
 - ActiveSupport::Notifications (instrumentation) is thread-safe.
 
+### Process-Global Singletons in rdkafka
+
+`Rdkafka::Config.logger` and `Rdkafka::Config.statistics_callback` are class-level (process-global) state. Currently, `Runner#initialize` sets both — with multiple runners in one process, the last one to initialize wins.
+
+**Resolution:**
+- `Rdkafka::Config.logger`: Set once by `PoolRunner` before starting any threads. All runners share the same logger instance (Ruby's `Logger` is thread-safe). This is already effectively the case today since the config logger is the same across runners.
+- `Rdkafka::Config.statistics_callback`: Create a multiplexing callback that `PoolRunner` installs once. It receives stats from all rdkafka clients and routes them to the correct consumer's processor based on the `group.id` in the stats payload. Each `Runner` registers its processor with the multiplexer rather than setting the global callback directly.
+
+### Per-Consumer Configuration
+
+`Racecar.config` is a global singleton, and `Config#load_consumer_class` mutates it in place. With multiple consumers, we need per-consumer config instances.
+
+**Resolution:**
+- `PoolRunner` creates a new `Racecar::Config` instance per consumer via `Racecar::Config.new`.
+- Base configuration (brokers, SSL, SASL, timeouts, Datadog settings) is copied from the global `Racecar.config` into each per-consumer config.
+- `load_consumer_class` is then called on the per-consumer config instance, which sets the consumer-specific values (group_id, subscriptions, max_wait_time, fetch_messages).
+- The global `Racecar.config` retains the shared/base settings but is not used directly by any `Runner` in pool mode.
+- Each `Runner` receives its per-consumer config instance.
+
+### Monitor Loop
+
+`PoolRunner`'s main thread monitors worker threads by calling `Thread#join(1)` in a round-robin loop (1-second timeout per thread). Each full iteration:
+- Checks if all threads are still alive.
+- Touches the liveness file if all are healthy.
+- If any thread has exited, calls `stop` on all remaining runners, joins them with a timeout, then exits the process.
+
+### Thread Naming and Logging
+
+- Each worker thread is named for observability: `Thread.current.name = "racecar:#{consumer_class.name}"`.
+- Each `Runner`'s logger formatter is configured to include the consumer class name or group ID as a prefix tag, so log lines from different consumers are distinguishable.
+
+### Datadog and Process-Global Teardown
+
+`Racecar::Datadog.close` is currently called per-runner on shutdown. In pool mode, this must only happen once after all runners have stopped.
+
+**Resolution:** `Runner` skips Datadog teardown when running inside a `PoolRunner` (controlled by an `owned_shutdown: false` parameter). `PoolRunner` calls `Racecar::Datadog.close` after all threads have joined.
+
 ## Changes to Existing Code
 
 ### Runner (`lib/racecar/runner.rb`)
 
-- Extract signal handling into a module so `PoolRunner` can own it instead.
+- Add `install_signals: true` parameter to `Runner#initialize`. When `false`, the runner does not install signal handlers — `PoolRunner` passes `false`.
+- Add `owned_shutdown: true` parameter. When `false`, the runner skips process-global teardown (Datadog close, etc.) — `PoolRunner` handles these.
 - Add a `stop` method that sets `@running = false`, allowing `PoolRunner` to stop individual runners without signals.
-- Remove direct `exit` / `Process.exit` calls — return control to the caller.
+- Remove direct `exit` / `Process.exit` calls — return control to the caller instead.
 - Main loop checks `@running` instead of only responding to signals.
+- Do not set `Rdkafka::Config.statistics_callback` directly — accept a callback parameter or skip when running in pool mode.
 
 ### Config (`lib/racecar/config.rb`)
 
 - Add `pool` DSL method that registers named pools (hash of pool name to array of consumer class names).
 - Add validation: no consumer appears in more than one pool.
-- `load_consumer_class` stays as-is — `PoolRunner` calls it once per consumer.
+- Add validation: consumers in pools cannot have `parallel_workers > 1`.
+- Support creating new `Config` instances and copying base settings from the global config.
+- `load_consumer_class` stays as-is — `PoolRunner` calls it on per-consumer config instances.
 
 ### CLI (`lib/racecar/cli.rb`)
 
 - Detect multiple ARGV consumer names — create `PoolRunner` instead of `Runner`.
 - Add `--pool` flag to select a named pool from config.
+- Specifying both `--pool` and consumer names on the CLI is a validation error.
 - Single consumer name — existing path (unchanged).
 
 ### Racecar Module (`lib/racecar.rb`)
 
-- Extend `Racecar.runner()` factory method or add `Racecar.pool_runner()` — when given multiple processors, return a `PoolRunner`.
+- Add `Racecar.pool_runner()` factory method for creating a `PoolRunner` from a list of processors and per-consumer configs.
 
 ### No Changes To
 
 - `Consumer` base class
 - `ConsumerSet`
-- `ParallelRunner`
+- `ParallelRunner` (validation that `parallel_workers` is incompatible with pools happens in `Config`, not in `ParallelRunner` itself)
 - `Producer`
 - `RebalanceListener`
 - Message processing logic
