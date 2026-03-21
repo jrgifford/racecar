@@ -68,6 +68,7 @@ racecar --pool user-events
 - On signal, `PoolRunner` sets a shared shutdown flag.
 - Each `Runner` checks the flag in its poll loop and exits gracefully.
 - `Runner` is refactored so signal handling can be owned externally.
+- `PoolRunner` also installs a SIGUSR1 handler that dumps all per-consumer configs (matching the existing single-consumer SIGUSR1 behavior, but for every consumer in the pool).
 
 ### Liveness Probe
 
@@ -75,6 +76,7 @@ racecar --pool user-events
 - Instead, `PoolRunner` touches the liveness file directly from its monitor loop, only after confirming all worker threads are alive.
 - The liveness file path and max interval settings are read from `Racecar.config` as usual.
 - `racecarctl liveness_probe` works unchanged — it just checks the file's mtime.
+- On shutdown, `PoolRunner` deletes the liveness file (matching the existing `LivenessProbe` shutdown behavior).
 - In single-consumer mode, the existing `LivenessProbe` class continues to work as today.
 
 ### Error Handling
@@ -113,7 +115,7 @@ racecar --pool user-events
 `PoolRunner`'s main thread monitors worker threads by calling `Thread#join(1)` in a round-robin loop (1-second timeout per thread). Each full iteration:
 - Checks if all threads are still alive.
 - Touches the liveness file if all are healthy.
-- If any thread has exited, calls `stop` on all remaining runners, joins them with a timeout, then exits the process.
+- If any thread has exited, calls `stop` on all remaining runners, joins them with a 30-second timeout, then exits the process. The 30-second default aligns with the typical K8s `terminationGracePeriodSeconds`.
 
 ### Thread Naming and Logging
 
@@ -172,6 +174,10 @@ racecar --pool user-events
 Reasoning: `ParallelRunner` uses `fork`, which would fork the entire pool process including all other consumer threads. Supporting per-consumer parallelism inside a pool would mean threading-within-threading — significant complexity for limited benefit.
 
 The two features are orthogonal: pools for consolidation, `parallel_workers` for scaling a single consumer. Pick one or the other per consumer.
+
+## Interaction with Daemonize
+
+`--daemonize` is not supported in pool mode. The daemonize feature writes a PID file named after `group_id`, and a pool has no single `group_id`. If `--daemonize` is used with `--pool` or multiple consumer names, a config validation error is raised at startup.
 
 ## Backward Compatibility
 
